@@ -26,3 +26,4 @@ jobs:
       - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1
       - run: echo ok
+# scenario 4: base に workflow の変更を入れるためのコメント
