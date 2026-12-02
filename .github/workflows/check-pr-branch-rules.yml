@@ -1,0 +1,24 @@
+# ktc-platform の check-pr-branch-rules.yml を模したダミー（merge-gate 検証用）。
+# PR タイトルに [danger-fail] を含めると失敗する（タイトル編集で解除されることの確認用）。
+name: check-pr-branch-rules
+
+on:
+  pull_request:
+    types: [opened, reopened, edited, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  danger:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - name: Check title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          case "$TITLE" in
+            *"[danger-fail]"*) echo "::error::タイトルに [danger-fail] が含まれています"; exit 1 ;;
+          esac
+          echo ok
