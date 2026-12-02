@@ -1,0 +1,77 @@
+# ktc-platform の mobile-webview-test.yml を模したダミー CI（merge-gate 検証用）。
+# トリガー・concurrency・結果ジョブの判定は本物と同じ。本体ジョブは mobile/ の値チェックだけを行う。
+name: mobile-webview-test
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches:
+      - 'main'
+      - 'feature/**'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      changed: ${{ steps.filter.outputs.changed }}
+    steps:
+      - name: Detect changed paths
+        id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            changed:
+              - 'mobile/**'
+              - '.github/workflows/mobile-webview-test.yml'
+
+  test:
+    needs: changes
+    if: needs.changes.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      # 待ち行列の直列化を観察できるよう、わざと時間をかける
+      - name: Wait
+        run: sleep 30
+      - name: Check values
+        run: bash scripts/check.sh mobile
+
+  mobile-ci-result:
+    needs: [changes, test]
+    # 取り消された run でも必ず結果を書く（skipped は必須チェックで合格扱いになるため）。取り消しは失敗とする
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - name: Judge result
+        env:
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
+          HAS_FAILURE: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+          CHANGED: ${{ needs.changes.outputs.changed }}
+          ALL_RAN: ${{ needs.test.result == 'success' }}
+        run: |
+          if [ "$IS_DRAFT" = "true" ]; then
+            echo "::error::Draft のため未検証です。Ready for review にすると CI が走り直します。"
+            exit 1
+          fi
+          if [ "$HAS_FAILURE" = "true" ]; then
+            echo "::error::失敗または取り消されたジョブがあります。"
+            exit 1
+          fi
+          if [ "$CHANGED" = "true" ] && [ "$ALL_RAN" != "true" ]; then
+            echo "::error::変更があるのに実行されなかったジョブがあります。"
+            exit 1
+          fi
+          echo "ok"

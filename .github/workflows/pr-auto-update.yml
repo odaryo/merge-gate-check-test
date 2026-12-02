@@ -1,0 +1,98 @@
+# auto-merge 待ちの PR を base ごとに 1 件ずつ base へ追従させる（Issue #11717）。
+# 「base を取り込む → CI が緑になるまで待つ → GitHub の auto-merge がマージする」を直列に回す。
+#
+# 必須チェックの一覧は次の 3 か所で揃える。CI ワークフローを追加・改名したときは全部を直す。
+#   - ruleset `feature branch` の必須チェック（backend-ci-result / front-ci-result / mobile-ci-result /
+#     migration-ci-result / danger。admin 設定）
+#   - 本ファイルの on.workflow_run.workflows（ワークフロー名）
+#   - .github/scripts/pr-auto-update.cjs の REQUIRED_WORKFLOW_FILES（ワークフローのファイル名）
+#
+# セキュリティ: App の秘密鍵を扱うため、PR 側のコードは checkout しない。
+# スクリプトは main から読み、PR の情報は API からだけ取得する。
+name: pr-auto-update
+
+on:
+  # pull_request_target は PR の base ブランチ上の定義で、workflow_run / schedule は main 上の定義で動く。
+  # すべての起動経路を有効にするには、本ファイルが main と各 base（feature/**）の両方に必要。
+  # スクリプトはどの経路でも main から読む
+  pull_request_target:
+    # 有効化・解除 / マージで base が進んだ
+    types: [auto_merge_enabled, auto_merge_disabled, closed]
+    branches:
+      - 'feature/**'
+  workflow_run:
+    # CI の結果が出た
+    workflows:
+      - backend-dev-test
+      - front dev test
+      - mobile-webview-test
+      - backend-dev-migration-test
+      - check-pr-branch-rules
+    types: [completed]
+  schedule:
+    # 取りこぼし対策（JST 9〜21 時の平日）
+    - cron: '*/15 0-12 * * 1-5'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  update:
+    # workflow_dispatch は dispatch 先の ref の定義で動くため、main 以外からの手動実行を止める。
+    # push 起因の CI 完了では runner を起動しない。
+    if: >-
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request')
+    # 全 base で 1 つ。各 run は auto-merge 待ちの PR を持つ全 base をまとめて処理する。
+    # ジョブ単位にするのは、if で skip される run（push 起因の CI 完了など）が待機中の run を押し出さないようにするため
+    concurrency:
+      group: pr-auto-update
+      cancel-in-progress: false
+    runs-on: ubuntu-slim
+    timeout-minutes: 15
+    # GITHUB_TOKEN は読み取りだけに使う。base の取り込み・auto-merge の解除・コメントは App トークンで行う
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout scripts from main
+        uses: actions/checkout@v5
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      # 本ファイルが base に入り、main にはまだスクリプトがない間（base → main の反映待ち）は何もしない
+      - name: Check the script exists on main
+        id: script
+        run: |
+          if [ -f .github/scripts/pr-auto-update.cjs ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::main に .github/scripts/pr-auto-update.cjs がないため何もしません"
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate a token
+        if: steps.script.outputs.exists == 'true'
+        id: generate_token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID_GITHUB_APPS }}
+          private-key: ${{ secrets.PRIVATE_KEY_GITHUB_APPS }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Update the head of each queue
+        if: steps.script.outputs.exists == 'true'
+        uses: actions/github-script@v8
+        env:
+          APP_TOKEN: ${{ steps.generate_token.outputs.token }}
+        with:
+          script: |
+            const run = require('./.github/scripts/pr-auto-update.cjs');
+            // GITHUB_TOKEN で head を更新すると pull_request の run が承認待ちになるため、
+            // 書き込みは App トークンのクライアントで行う
+            const appGithub = new github.constructor({ auth: process.env.APP_TOKEN });
+            await run({ github, appGithub, context, core });
