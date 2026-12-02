@@ -1,0 +1,28 @@
+# 承認用アカウントの代わりに github-actions[bot] で PR を承認する（merge-gate 検証用）。
+# 前提: Settings → Actions → General の「Allow GitHub Actions to create and approve pull requests」が ON
+name: approve
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: 承認する PR 番号（空白区切りで複数可）
+        required: true
+
+permissions:
+  pull-requests: write
+
+jobs:
+  approve:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - name: Approve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRS: ${{ inputs.pr }}
+        run: |
+          for pr in $PRS; do
+            gh pr review "$pr" --approve --body "approved by workflow" -R "$GITHUB_REPOSITORY"
+            gh pr view "$pr" --json number,reviewDecision -R "$GITHUB_REPOSITORY"
+          done
