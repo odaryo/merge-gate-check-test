@@ -71,7 +71,10 @@ function httpError(status, message = `HTTP ${status}`) {
   return Object.assign(new Error(message), { status });
 }
 
-/** API のモック。prs: 一覧、runsBySha / behindBySha: 判定材料、updateBranch: 挙動を差し替える関数 */
+/**
+ * API のモック。prs: 一覧、runsBySha / behindBySha: 判定材料、updateBranch: 挙動を差し替える関数。
+ * update-branch が例外を投げなければ、その後の既定の getPullRequest は新しい head を返す
+ */
 function makeApi({
   prs,
   runsBySha = {},
@@ -81,16 +84,27 @@ function makeApi({
 }) {
   const calls = { updateBranch: [], disable: [] };
   const byNumber = new Map(prs.map((p) => [p.number, p]));
+  const updated = new Set();
   return {
     calls,
     listOpenPullRequests: async () => prs,
-    getPullRequest: getPullRequest || (async (n) => byNumber.get(n)),
+    getPullRequest:
+      getPullRequest ||
+      (async (n) => {
+        const pr = byNumber.get(n);
+        return updated.has(n)
+          ? { ...pr, headRefOid: `${pr.headRefOid}-updated` }
+          : pr;
+      }),
     listWorkflowRuns: async (sha) => runsBySha[sha] ?? greenRuns(),
     behindBy: async (_base, head) => behindBySha[head] ?? 0,
     updateBranch: async (n, sha) => {
       calls.updateBranch.push(n);
-      if (updateBranch) return updateBranch(n, sha, calls.updateBranch.length);
-      return { status: 202 };
+      const result = updateBranch
+        ? await updateBranch(n, sha, calls.updateBranch.length)
+        : { status: 202 };
+      updated.add(n);
+      return result;
     },
     disableAutoMerge: async (pr, body) => {
       calls.disable.push({ number: pr.number, body });
@@ -484,6 +498,49 @@ test('run: 422 の後にコンフリクトが分かれば解除する', async ()
   await runWith(api);
   assert.equal(api.calls.updateBranch.length, 1);
   assert.match(api.calls.disable[0].body, /コンフリクト/);
+});
+
+test(`run: update-branch を受け付けても head が変わらないことが ${UPDATE_BRANCH_RETRY.attempts} 回続いたら解除して次の PR に進む`, async () => {
+  const prs = [
+    makePr({ number: 1, headRefOid: 'h1' }),
+    makePr({
+      number: 2,
+      headRefOid: 'h2',
+      autoMergeRequest: { enabledAt: minutesAgo(5) },
+    }),
+  ];
+  const api = makeApi({
+    prs,
+    behindBySha: { h1: 1, h2: 1 },
+    // #1 は受け付けられるが head が変わらない。#2 は通常どおり更新される
+    getPullRequest: async (n) =>
+      n === 1 ? prs[0] : { ...prs[1], headRefOid: 'h2-updated' },
+  });
+  await runWith(api);
+  assert.deepEqual(api.calls.updateBranch, [
+    ...Array(UPDATE_BRANCH_RETRY.attempts).fill(1),
+    2,
+  ]);
+  assert.deepEqual(
+    api.calls.disable.map((d) => d.number),
+    [1]
+  );
+  assert.match(api.calls.disable[0].body, /head が更新されませんでした/);
+});
+
+test('run: head の更新を待ちきれなくても、その後に head が変わっていれば何もしない', async () => {
+  const prs = [makePr({ number: 1, headRefOid: 'h1' })];
+  let reads = 0;
+  const api = makeApi({
+    prs,
+    behindBySha: { h1: 1 },
+    // 待機中（12 回）は古い head、その後の確認で新しい head を返す
+    getPullRequest: async () =>
+      ++reads > 12 ? { ...prs[0], headRefOid: 'late' } : prs[0],
+  });
+  await runWith(api);
+  assert.equal(api.calls.updateBranch.length, 1);
+  assert.deepEqual(api.calls.disable, []);
 });
 
 test('run: 1 つの base で例外が出ても他の base は処理し、最後に失敗させる', async () => {

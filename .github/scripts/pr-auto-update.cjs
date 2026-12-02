@@ -211,8 +211,6 @@ function decideAction({ pr, ci, behindBy, now }) {
 }
 
 function buildComment(reason, detail = {}) {
-  const reenable =
-    '修正して push したあと、再度「Enable auto-merge」を押してください。';
   const lines = [
     COMMENT_MARKER,
     '### auto-merge を解除しました（pr-auto-update）',
@@ -238,8 +236,8 @@ function buildComment(reason, detail = {}) {
       }
       lines.push(
         '',
-        'flaky なテストが原因の場合は、失敗した run を「Re-run failed jobs」でやり直し、緑になったら再度「Enable auto-merge」を押してください。',
-        `それ以外は、${reenable}`
+        'CI のエラーを解消したあと、再度「Enable auto-merge」を押してください。',
+        '一時的な失敗で Re-run する場合は、先に「Re-run failed jobs」を押してから「Enable auto-merge」を押してください。逆の順だと、失敗したままの CI を見てすぐに再び解除されます。'
       );
       break;
     }
@@ -263,7 +261,7 @@ function buildComment(reason, detail = {}) {
       break;
     case 'update-failed':
       lines.push(
-        `base の取り込み（update-branch）が ${UPDATE_BRANCH_RETRY.attempts} 回続けて失敗しました（422）。`,
+        `base の取り込み（update-branch）が ${UPDATE_BRANCH_RETRY.attempts} 回続けて失敗しました。`,
         '「Update branch」を手動で押して base を取り込んだあと、再度「Enable auto-merge」を押してください。'
       );
       if (detail.message) lines.push('', `> ${detail.message}`);
@@ -388,6 +386,7 @@ async function refreshUntilMergeableKnown({ api, core, sleep }, pr) {
   return current.mergeable === 'UNKNOWN' ? null : current;
 }
 
+/** head が oldSha から変わるのを待つ。変われば true、時間内に変わらなければ false を返す */
 async function waitForHeadChange({ api, core, sleep }, number, oldSha) {
   for (
     let waited = 0;
@@ -398,16 +397,16 @@ async function waitForHeadChange({ api, core, sleep }, number, oldSha) {
     const pr = await api.getPullRequest(number);
     if (pr.headRefOid !== oldSha) {
       core.info(`#${number}: head が ${pr.headRefOid} に更新されました`);
-      return;
+      return true;
     }
   }
-  core.info(
-    `#${number}: ${HEAD_CHANGE_WAIT.timeoutMs / 1000} 秒以内に head の更新を確認できませんでした`
-  );
+  return false;
 }
 
 /**
  * update-branch を実行する。
+ * 失敗（422、または受け付けられたのに head が変わらない）は数回まで繰り返し、続けば解除して次の PR に進む。
+ * head が変わらない失敗を数えないと、毎回の起動で取り込みを繰り返して待ち行列が止まる。
  * @returns {'stop'|'next'} stop: この base の処理を終える / next: 解除したので次の PR に進む
  */
 async function updateBranch(ctx, pr, disable) {
@@ -417,33 +416,33 @@ async function updateBranch(ctx, pr, disable) {
     try {
       await api.updateBranch(pr.number, pr.headRefOid);
       core.info(`#${pr.number}: update-branch を受け付けました`);
-      await waitForHeadChange(ctx, pr.number, pr.headRefOid);
-      return 'stop';
+      if (await waitForHeadChange(ctx, pr.number, pr.headRefOid)) return 'stop';
+      lastMessage = `update-branch は受け付けられましたが、${HEAD_CHANGE_WAIT.timeoutMs / 1000} 秒以内に head が更新されませんでした`;
     } catch (error) {
       if (error.status === 403) {
         await disable(pr, 'update-forbidden', { message: error.message });
         return 'next';
       }
       if (error.status !== 422) throw error;
-
-      lastMessage = error.message;
-      core.info(
-        `#${pr.number}: update-branch が 422 を返しました（${attempt} 回目）: ${error.message}`
-      );
-      const latest = await api.getPullRequest(pr.number);
-      if (latest.state !== 'OPEN' || latest.headRefOid !== pr.headRefOid)
-        return 'stop';
-      if (latest.mergeable === 'CONFLICTING') {
-        await disable(latest, 'conflict');
-        return 'next';
-      }
-      if (
-        (await api.behindBy(latest.baseRef.target.oid, latest.headRefOid)) === 0
-      )
-        return 'stop';
-      if (attempt < UPDATE_BRANCH_RETRY.attempts)
-        await sleep(UPDATE_BRANCH_RETRY.intervalMs);
+      lastMessage = `422: ${error.message}`;
     }
+
+    core.info(
+      `#${pr.number}: update-branch に失敗しました（${attempt} 回目）: ${lastMessage}`
+    );
+    const latest = await api.getPullRequest(pr.number);
+    if (latest.state !== 'OPEN' || latest.headRefOid !== pr.headRefOid)
+      return 'stop';
+    if (latest.mergeable === 'CONFLICTING') {
+      await disable(latest, 'conflict');
+      return 'next';
+    }
+    if (
+      (await api.behindBy(latest.baseRef.target.oid, latest.headRefOid)) === 0
+    )
+      return 'stop';
+    if (attempt < UPDATE_BRANCH_RETRY.attempts)
+      await sleep(UPDATE_BRANCH_RETRY.intervalMs);
   }
   await disable(pr, 'update-failed', { message: lastMessage });
   return 'next';

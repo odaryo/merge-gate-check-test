@@ -46,6 +46,22 @@ base: `feature/merge-gate-test-2`。
    - A が緑になり GitHub の auto-merge でマージされる
    - A のマージ（closed）で起動した run が B に base を取り込み、B の CI が緑になってマージされる
 
+## シナリオ 4: base に `.github/workflows` の変更が入ったときの update-branch
+
+base: `feature/merge-gate-test-4`。GitHub App には Workflows 権限を付けていない（Contents と Pull requests だけ）。
+
+| PR | head | 変更 |
+|---|---|---|
+| C | `work/s4-c` | `.github/workflows/cancel.yml` にコメントを 1 行足す |
+| A | `work/s4-a` | `docs/s4-a.md` を足す |
+
+1. A・C を承認し、C をマージする（A が behind になる）
+2. A で Enable auto-merge
+3. 見ること（pr-auto-update のログ）:
+   - 403 → A の auto-merge が `update-forbidden` で解除される
+   - 受け付けられたのに head が変わらない → 3 回繰り返したあと `update-failed` で解除される
+   - head が変わる → A の CI が緑になりマージされる（Workflows 権限は不要）
+
 ## 見る場所
 
 - Actions → pr-auto-update の各 run のログ（`<base> の先頭 #N: <action>（<reason>）`）
