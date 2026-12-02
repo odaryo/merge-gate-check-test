@@ -25,7 +25,25 @@ jobs:
       pull-requests: read
     outputs:
       changed: ${{ steps.filter.outputs.changed }}
+      draft: ${{ steps.pr.outputs.draft }}
     steps:
+      # draft はイベントの値ではなく、現在の PR の状態で判定する（本物と同じ）
+      - name: Get the current draft state
+        id: pr
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          draft=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.draft')
+          case "$draft" in
+            true | false) echo "draft=$draft" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "::error::PR の draft 状態を取得できませんでした: $draft"
+              exit 1
+              ;;
+          esac
       - name: Detect changed paths
         id: filter
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
@@ -57,7 +75,7 @@ jobs:
     steps:
       - name: Judge result
         env:
-          IS_DRAFT: ${{ github.event.pull_request.draft }}
+          IS_DRAFT: ${{ needs.changes.outputs.draft }}
           HAS_FAILURE: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
           CHANGED: ${{ needs.changes.outputs.changed }}
           ALL_RAN: ${{ needs.test.result == 'success' }}
